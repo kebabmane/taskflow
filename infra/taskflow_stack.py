@@ -18,6 +18,8 @@ from aws_cdk import (
     aws_iam as iam,
     aws_lambda as lambda_,
     aws_logs as logs,
+    aws_route53 as route53,
+    aws_route53_targets as route53_targets,
     aws_s3 as s3,
     aws_s3_deployment as s3_deployment,
     aws_s3_notifications as s3n,
@@ -398,6 +400,34 @@ class TaskFlowStack(Stack):
             distribution_paths=["/*"],
         )
 
+        # Route 53 Private Hosted Zone - import existing zone by ID
+        hosted_zone = route53.HostedZone.from_hosted_zone_attributes(
+            self,
+            "TaskFlowZone",
+            hosted_zone_id="Z1044868L093L0P18TFH",
+            zone_name="taskflow.com",
+        )
+
+        # DNS Record for frontend - CNAME to CloudFront
+        route53.CnameRecord(
+            self,
+            "FrontendDnsRecord",
+            zone=hosted_zone,
+            record_name="app",
+            domain_name=distribution.distribution_domain_name,
+            ttl=Duration.minutes(5),
+        )
+
+        # DNS Record for API - CNAME to ALB
+        route53.CnameRecord(
+            self,
+            "ApiDnsRecord",
+            zone=hosted_zone,
+            record_name="api",
+            domain_name=fargate_service.load_balancer.load_balancer_dns_name,
+            ttl=Duration.minutes(5),
+        )
+
         # Outputs
         CfnOutput(self, "VpcId", value=vpc.vpc_id)
         CfnOutput(self, "ApiUrl", value=fargate_service.load_balancer.load_balancer_dns_name)
@@ -409,3 +439,5 @@ class TaskFlowStack(Stack):
         CfnOutput(self, "PreferencesTableName", value=preferences_table.table_name)
         CfnOutput(self, "FrontendUrl", value=f"https://{distribution.distribution_domain_name}")
         CfnOutput(self, "FrontendBucketName", value=frontend_bucket.bucket_name)
+        CfnOutput(self, "AppDomain", value="app.taskflow.com")
+        CfnOutput(self, "ApiDomain", value="api.taskflow.com")
