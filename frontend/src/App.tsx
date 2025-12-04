@@ -1,5 +1,4 @@
 import { Routes, Route, Navigate } from 'react-router-dom';
-import { useEffect } from 'react';
 import { useAuth } from './auth/AuthContext';
 import { apiClient } from './api/client';
 import { AppLayout } from './components/layout/AppLayout';
@@ -10,7 +9,12 @@ import { TaskDetail } from './pages/TaskDetail';
 import { Settings } from './pages/Settings';
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
-  const { isAuthenticated, isLoading } = useAuth();
+  const { isAuthenticated, isLoading, getAccessToken } = useAuth();
+
+  // Set token getter synchronously before rendering protected content
+  if (isAuthenticated) {
+    apiClient.setTokenGetter(getAccessToken);
+  }
 
   if (isLoading) {
     return <div>Loading...</div>;
@@ -24,14 +28,6 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
 }
 
 export default function App() {
-  const { getAccessToken, isAuthenticated } = useAuth();
-
-  useEffect(() => {
-    if (isAuthenticated) {
-      apiClient.setTokenGetter(getAccessToken);
-    }
-  }, [isAuthenticated, getAccessToken]);
-
   return (
     <Routes>
       <Route path="/login" element={<Login />} />

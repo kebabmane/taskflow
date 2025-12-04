@@ -5,6 +5,8 @@ from aws_cdk import (
     Duration,
     RemovalPolicy,
     Stack,
+    aws_cloudfront as cloudfront,
+    aws_cloudfront_origins as origins,
     aws_cognito as cognito,
     aws_dynamodb as dynamodb,
     aws_ec2 as ec2,
@@ -17,6 +19,7 @@ from aws_cdk import (
     aws_lambda as lambda_,
     aws_logs as logs,
     aws_s3 as s3,
+    aws_s3_deployment as s3_deployment,
     aws_s3_notifications as s3n,
     aws_sns as sns,
     aws_sns_subscriptions as subscriptions,
@@ -146,12 +149,6 @@ class TaskFlowStack(Stack):
                 user_password=True,
                 user_srp=True,
             ),
-            o_auth=cognito.OAuthSettings(
-                flows=cognito.OAuthFlows(authorization_code_grant=True),
-                scopes=[cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL],
-                callback_urls=["http://localhost:5173/"],
-                logout_urls=["http://localhost:5173/login"],
-            ),
             prevent_user_existence_errors=True,
         )
 
@@ -193,7 +190,7 @@ class TaskFlowStack(Stack):
             memory_limit_mib=1024,
             desired_count=1,
             task_image_options=ecs_patterns.ApplicationLoadBalancedTaskImageOptions(
-                image=ecs.ContainerImage.from_registry("amazon/amazon-ecs-sample"),
+                image=ecs.ContainerImage.from_ecr_repository(ecr_repo, "latest"),
                 container_port=8000,
                 environment={
                     "AWS_REGION": self.region,
@@ -322,6 +319,85 @@ class TaskFlowStack(Stack):
             removal_policy=RemovalPolicy.DESTROY,
         )
 
+        # Frontend Hosting - S3 + CloudFront
+        frontend_bucket = s3.Bucket(
+            self,
+            "FrontendBucket",
+            bucket_name=f"taskflow-frontend-{self.region}-{self.account}",
+            encryption=s3.BucketEncryption.S3_MANAGED,
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            removal_policy=RemovalPolicy.DESTROY,
+            auto_delete_objects=True,
+        )
+
+        # CloudFront Origin Access Identity
+        origin_access_identity = cloudfront.OriginAccessIdentity(
+            self,
+            "FrontendOAI",
+            comment="OAI for TaskFlow frontend",
+        )
+        frontend_bucket.grant_read(origin_access_identity)
+
+        # API Origin for CloudFront
+        api_origin = origins.HttpOrigin(
+            fargate_service.load_balancer.load_balancer_dns_name,
+            protocol_policy=cloudfront.OriginProtocolPolicy.HTTP_ONLY,
+        )
+
+        # CloudFront Distribution
+        distribution = cloudfront.Distribution(
+            self,
+            "FrontendDistribution",
+            default_behavior=cloudfront.BehaviorOptions(
+                origin=origins.S3Origin(
+                    frontend_bucket,
+                    origin_access_identity=origin_access_identity,
+                ),
+                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                cache_policy=cloudfront.CachePolicy.CACHING_OPTIMIZED,
+            ),
+            additional_behaviors={
+                "/api/*": cloudfront.BehaviorOptions(
+                    origin=api_origin,
+                    viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                    allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL,
+                    cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
+                    origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER,
+                ),
+                "/health": cloudfront.BehaviorOptions(
+                    origin=api_origin,
+                    viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                    allowed_methods=cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+                    cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
+                ),
+            },
+            default_root_object="index.html",
+            error_responses=[
+                cloudfront.ErrorResponse(
+                    http_status=404,
+                    response_http_status=200,
+                    response_page_path="/index.html",
+                    ttl=Duration.seconds(0),
+                ),
+                cloudfront.ErrorResponse(
+                    http_status=403,
+                    response_http_status=200,
+                    response_page_path="/index.html",
+                    ttl=Duration.seconds(0),
+                ),
+            ],
+        )
+
+        # Deploy frontend assets
+        s3_deployment.BucketDeployment(
+            self,
+            "FrontendDeployment",
+            sources=[s3_deployment.Source.asset("../frontend/dist")],
+            destination_bucket=frontend_bucket,
+            distribution=distribution,
+            distribution_paths=["/*"],
+        )
+
         # Outputs
         CfnOutput(self, "VpcId", value=vpc.vpc_id)
         CfnOutput(self, "ApiUrl", value=fargate_service.load_balancer.load_balancer_dns_name)
@@ -331,3 +407,5 @@ class TaskFlowStack(Stack):
         CfnOutput(self, "AttachmentsBucketName", value=attachments_bucket.bucket_name)
         CfnOutput(self, "TasksTableName", value=tasks_table.table_name)
         CfnOutput(self, "PreferencesTableName", value=preferences_table.table_name)
+        CfnOutput(self, "FrontendUrl", value=f"https://{distribution.distribution_domain_name}")
+        CfnOutput(self, "FrontendBucketName", value=frontend_bucket.bucket_name)
