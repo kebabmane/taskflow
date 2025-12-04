@@ -10,9 +10,10 @@ import {
   Modal,
   Alert,
   Select,
+  FileUpload,
   type SelectProps,
 } from '@cloudscape-design/components';
-import { useTask, useUpdateTask, useDeleteTask, useUpdateTaskStatus } from '../api/tasks';
+import { useTask, useUpdateTask, useDeleteTask, useUpdateTaskStatus, useGetUploadUrl, useConfirmUpload, useDeleteAttachment } from '../api/tasks';
 import { TaskForm } from '../components/tasks/TaskForm';
 import { StatusBadge, PriorityBadge } from '../components/common/StatusBadge';
 import type { TaskUpdate, TaskStatus } from '../api/types';
@@ -30,8 +31,13 @@ export function TaskDetail() {
   const updateTask = useUpdateTask();
   const deleteTask = useDeleteTask();
   const updateStatus = useUpdateTaskStatus();
+  const getUploadUrl = useGetUploadUrl();
+  const confirmUpload = useConfirmUpload();
+  const deleteAttachment = useDeleteAttachment();
   const [showEditModal, setShowEditModal] = useState(false);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [uploading, setUploading] = useState(false);
 
   if (isLoading) {
     return <Box>Loading...</Box>;
@@ -66,6 +72,55 @@ export function TaskDetail() {
 
   const handleStatusChange = (status: TaskStatus) => {
     updateStatus.mutate({ taskId: task.task_id, status });
+  };
+
+  const handleFileUpload = async () => {
+    if (selectedFiles.length === 0) return;
+
+    setUploading(true);
+    try {
+      for (const file of selectedFiles) {
+        // Get presigned upload URL
+        const uploadData = await getUploadUrl.mutateAsync({
+          taskId: task.task_id,
+          data: {
+            filename: file.name,
+            content_type: file.type || 'application/octet-stream',
+            size_bytes: file.size,
+          },
+        });
+
+        // Upload file directly to S3
+        await fetch(uploadData.upload_url, {
+          method: 'PUT',
+          body: file,
+          headers: {
+            'Content-Type': file.type || 'application/octet-stream',
+          },
+        });
+
+        // Confirm upload
+        await confirmUpload.mutateAsync({
+          taskId: task.task_id,
+          data: {
+            attachment_id: uploadData.attachment_id,
+            filename: file.name,
+            content_type: file.type || 'application/octet-stream',
+            size_bytes: file.size,
+            s3_key: uploadData.s3_key,
+          },
+        });
+      }
+      setSelectedFiles([]);
+    } catch (err) {
+      console.error('Upload failed:', err);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleDeleteAttachment = (attachmentId: string) => {
+    deleteAttachment.mutate({ taskId: task.task_id, attachmentId });
   };
 
   return (
@@ -138,19 +193,49 @@ export function TaskDetail() {
       </Container>
 
       <Container header={<Header>Attachments ({task.attachments.length})</Header>}>
-        {task.attachments.length === 0 ? (
-          <Box textAlign="center" padding="l">
-            No attachments
-          </Box>
-        ) : (
-          <SpaceBetween size="s">
-            {task.attachments.map((att) => (
-              <Box key={att.attachment_id}>
-                {att.filename} ({Math.round(att.size_bytes / 1024)} KB)
-              </Box>
-            ))}
-          </SpaceBetween>
-        )}
+        <SpaceBetween size="l">
+          <FileUpload
+            onChange={({ detail }) => setSelectedFiles(detail.value)}
+            value={selectedFiles}
+            i18nStrings={{
+              uploadButtonText: (e) => (e ? 'Choose files' : 'Choose file'),
+              dropzoneText: (e) => (e ? 'Drop files to upload' : 'Drop file to upload'),
+              removeFileAriaLabel: (e) => `Remove file ${e + 1}`,
+              limitShowFewer: 'Show fewer files',
+              limitShowMore: 'Show more files',
+              errorIconAriaLabel: 'Error',
+            }}
+            multiple
+            showFileLastModified
+            showFileSize
+            tokenLimit={3}
+          />
+          {selectedFiles.length > 0 && (
+            <Button onClick={handleFileUpload} loading={uploading}>
+              Upload {selectedFiles.length} file{selectedFiles.length > 1 ? 's' : ''}
+            </Button>
+          )}
+          {task.attachments.length === 0 ? (
+            <Box textAlign="center" color="text-status-inactive">
+              No attachments yet
+            </Box>
+          ) : (
+            <SpaceBetween size="s">
+              {task.attachments.map((att) => (
+                <div key={att.attachment_id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <span>
+                    {att.filename} ({Math.round(att.size_bytes / 1024)} KB)
+                  </span>
+                  <Button
+                    variant="icon"
+                    iconName="remove"
+                    onClick={() => handleDeleteAttachment(att.attachment_id)}
+                  />
+                </div>
+              ))}
+            </SpaceBetween>
+          )}
+        </SpaceBetween>
       </Container>
 
       <Modal
