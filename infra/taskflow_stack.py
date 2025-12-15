@@ -7,6 +7,8 @@ from aws_cdk import (
     Stack,
     aws_cloudfront as cloudfront,
     aws_cloudfront_origins as origins,
+    aws_cloudwatch as cloudwatch,
+    aws_cloudwatch_actions as cw_actions,
     aws_cognito as cognito,
     aws_dynamodb as dynamodb,
     aws_ec2 as ec2,
@@ -25,6 +27,7 @@ from aws_cdk import (
     aws_s3_notifications as s3n,
     aws_sns as sns,
     aws_sns_subscriptions as subscriptions,
+    aws_wafv2 as wafv2,
 )
 from constructs import Construct
 
@@ -204,6 +207,9 @@ class TaskFlowStack(Stack):
                     "COGNITO_USER_POOL_ID": user_pool.user_pool_id,
                     "COGNITO_CLIENT_ID": user_pool_client.user_pool_client_id,
                     "COGNITO_REGION": self.region,
+                    # Service API key for Marvin agent (in production, use Secrets Manager)
+                    "SERVICE_API_KEY": "marvin-super-secret-key-42",
+                    "SERVICE_USER_ID": "marvin-agent",
                 },
                 task_role=task_role,
                 enable_logging=True,
@@ -263,6 +269,13 @@ class TaskFlowStack(Stack):
             removal_policy=RemovalPolicy.DESTROY,
         )
 
+        # Lambda Powertools Layer
+        powertools_layer = lambda_.LayerVersion.from_layer_version_arn(
+            self,
+            "PowertoolsLayer",
+            f"arn:aws:lambda:{self.region}:017000801446:layer:AWSLambdaPowertoolsPythonV3-python312-x86_64:7",
+        )
+
         # Lambda Functions
         # Image Processor Lambda
         image_processor = lambda_.Function(
@@ -274,9 +287,14 @@ class TaskFlowStack(Stack):
             code=lambda_.Code.from_asset("../lambdas/image_processor"),
             timeout=Duration.seconds(60),
             memory_size=512,
+            layers=[powertools_layer],
+            tracing=lambda_.Tracing.ACTIVE,
             environment={
                 "DYNAMODB_TASKS_TABLE": tasks_table.table_name,
                 "S3_BUCKET": attachments_bucket.bucket_name,
+                "POWERTOOLS_SERVICE_NAME": "taskflow-image-processor",
+                "POWERTOOLS_METRICS_NAMESPACE": "TaskFlow",
+                "LOG_LEVEL": "INFO",
             },
         )
         tasks_table.grant_read_write_data(image_processor)
@@ -298,10 +316,15 @@ class TaskFlowStack(Stack):
             code=lambda_.Code.from_asset("../lambdas/notification_service"),
             timeout=Duration.seconds(60),
             memory_size=256,
+            layers=[powertools_layer],
+            tracing=lambda_.Tracing.ACTIVE,
             environment={
                 "DYNAMODB_TASKS_TABLE": tasks_table.table_name,
                 "DYNAMODB_PREFERENCES_TABLE": preferences_table.table_name,
                 "SNS_TOPIC_ARN": notification_topic.topic_arn,
+                "POWERTOOLS_SERVICE_NAME": "taskflow-notification-service",
+                "POWERTOOLS_METRICS_NAMESPACE": "TaskFlow",
+                "LOG_LEVEL": "INFO",
             },
         )
         tasks_table.grant_read_data(notification_lambda)
@@ -325,9 +348,14 @@ class TaskFlowStack(Stack):
             code=lambda_.Code.from_asset("../lambdas/data_cleanup"),
             timeout=Duration.seconds(300),
             memory_size=256,
+            layers=[powertools_layer],
+            tracing=lambda_.Tracing.ACTIVE,
             environment={
                 "DYNAMODB_TASKS_TABLE": tasks_table.table_name,
                 "S3_BUCKET": attachments_bucket.bucket_name,
+                "POWERTOOLS_SERVICE_NAME": "taskflow-data-cleanup",
+                "POWERTOOLS_METRICS_NAMESPACE": "TaskFlow",
+                "LOG_LEVEL": "INFO",
             },
         )
         tasks_table.grant_read_write_data(cleanup_lambda)
@@ -477,7 +505,167 @@ class TaskFlowStack(Stack):
             ),
         )
 
+        # WAF Web ACL for CloudFront
+        web_acl = wafv2.CfnWebACL(
+            self,
+            "WebAcl",
+            default_action=wafv2.CfnWebACL.DefaultActionProperty(allow={}),
+            scope="CLOUDFRONT",
+            visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
+                cloud_watch_metrics_enabled=True,
+                metric_name="TaskFlowWAF",
+                sampled_requests_enabled=True,
+            ),
+            rules=[
+                # AWS Managed Rules - Common Rule Set
+                wafv2.CfnWebACL.RuleProperty(
+                    name="AWSManagedRulesCommonRuleSet",
+                    priority=1,
+                    override_action=wafv2.CfnWebACL.OverrideActionProperty(none={}),
+                    statement=wafv2.CfnWebACL.StatementProperty(
+                        managed_rule_group_statement=wafv2.CfnWebACL.ManagedRuleGroupStatementProperty(
+                            vendor_name="AWS",
+                            name="AWSManagedRulesCommonRuleSet",
+                        )
+                    ),
+                    visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
+                        cloud_watch_metrics_enabled=True,
+                        metric_name="AWSManagedRulesCommonRuleSet",
+                        sampled_requests_enabled=True,
+                    ),
+                ),
+                # AWS Managed Rules - Known Bad Inputs
+                wafv2.CfnWebACL.RuleProperty(
+                    name="AWSManagedRulesKnownBadInputsRuleSet",
+                    priority=2,
+                    override_action=wafv2.CfnWebACL.OverrideActionProperty(none={}),
+                    statement=wafv2.CfnWebACL.StatementProperty(
+                        managed_rule_group_statement=wafv2.CfnWebACL.ManagedRuleGroupStatementProperty(
+                            vendor_name="AWS",
+                            name="AWSManagedRulesKnownBadInputsRuleSet",
+                        )
+                    ),
+                    visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
+                        cloud_watch_metrics_enabled=True,
+                        metric_name="AWSManagedRulesKnownBadInputsRuleSet",
+                        sampled_requests_enabled=True,
+                    ),
+                ),
+                # Rate limiting rule
+                wafv2.CfnWebACL.RuleProperty(
+                    name="RateLimitRule",
+                    priority=3,
+                    action=wafv2.CfnWebACL.RuleActionProperty(block={}),
+                    statement=wafv2.CfnWebACL.StatementProperty(
+                        rate_based_statement=wafv2.CfnWebACL.RateBasedStatementProperty(
+                            limit=2000,
+                            aggregate_key_type="IP",
+                        )
+                    ),
+                    visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
+                        cloud_watch_metrics_enabled=True,
+                        metric_name="RateLimitRule",
+                        sampled_requests_enabled=True,
+                    ),
+                ),
+            ],
+        )
+
+        # Associate WAF with CloudFront (requires updating distribution)
+        # Note: CloudFront WAF association requires the WebACL ARN
+        CfnOutput(self, "WebAclArn", value=web_acl.attr_arn)
+
+        # Alerts SNS Topic
+        alerts_topic = sns.Topic(
+            self,
+            "AlertsTopic",
+            topic_name="taskflow-alerts",
+        )
+
+        # CloudWatch Alarms
+        # ECS CPU Alarm
+        ecs_cpu_alarm = cloudwatch.Alarm(
+            self,
+            "EcsCpuAlarm",
+            alarm_name="TaskFlow-ECS-HighCPU",
+            metric=fargate_service.service.metric_cpu_utilization(),
+            threshold=80,
+            evaluation_periods=3,
+            datapoints_to_alarm=2,
+            comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+            alarm_description="ECS CPU utilization is above 80%",
+        )
+        ecs_cpu_alarm.add_alarm_action(cw_actions.SnsAction(alerts_topic))
+
+        # ECS Memory Alarm
+        ecs_memory_alarm = cloudwatch.Alarm(
+            self,
+            "EcsMemoryAlarm",
+            alarm_name="TaskFlow-ECS-HighMemory",
+            metric=fargate_service.service.metric_memory_utilization(),
+            threshold=80,
+            evaluation_periods=3,
+            datapoints_to_alarm=2,
+            comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+            alarm_description="ECS Memory utilization is above 80%",
+        )
+        ecs_memory_alarm.add_alarm_action(cw_actions.SnsAction(alerts_topic))
+
+        # Lambda Error Alarms
+        for lambda_fn, name in [
+            (image_processor, "ImageProcessor"),
+            (notification_lambda, "NotificationService"),
+            (cleanup_lambda, "DataCleanup"),
+        ]:
+            error_alarm = cloudwatch.Alarm(
+                self,
+                f"{name}ErrorAlarm",
+                alarm_name=f"TaskFlow-Lambda-{name}-Errors",
+                metric=lambda_fn.metric_errors(period=Duration.minutes(5)),
+                threshold=1,
+                evaluation_periods=1,
+                comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+                alarm_description=f"Lambda {name} has errors",
+            )
+            error_alarm.add_alarm_action(cw_actions.SnsAction(alerts_topic))
+
+        # DynamoDB Throttle Alarm
+        dynamodb_throttle_alarm = cloudwatch.Alarm(
+            self,
+            "DynamoDBThrottleAlarm",
+            alarm_name="TaskFlow-DynamoDB-Throttled",
+            metric=tasks_table.metric_throttled_requests_for_operations(
+                operations=[dynamodb.Operation.PUT_ITEM, dynamodb.Operation.GET_ITEM, dynamodb.Operation.QUERY],
+                period=Duration.minutes(5),
+            ),
+            threshold=1,
+            evaluation_periods=1,
+            comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+            alarm_description="DynamoDB requests are being throttled",
+        )
+        dynamodb_throttle_alarm.add_alarm_action(cw_actions.SnsAction(alerts_topic))
+
+        # ALB 5xx Error Alarm
+        from aws_cdk import aws_elasticloadbalancingv2 as elbv2
+
+        alb_5xx_alarm = cloudwatch.Alarm(
+            self,
+            "Alb5xxAlarm",
+            alarm_name="TaskFlow-ALB-5xxErrors",
+            metric=fargate_service.load_balancer.metric_http_code_elb(
+                code=elbv2.HttpCodeElb.ELB_5XX_COUNT,
+                period=Duration.minutes(5),
+            ),
+            threshold=10,
+            evaluation_periods=2,
+            datapoints_to_alarm=2,
+            comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+            alarm_description="ALB is returning 5xx errors",
+        )
+        alb_5xx_alarm.add_alarm_action(cw_actions.SnsAction(alerts_topic))
+
         # Outputs
+        CfnOutput(self, "AlertsTopicArn", value=alerts_topic.topic_arn)
         CfnOutput(self, "VpcId", value=vpc.vpc_id)
         CfnOutput(self, "ApiUrl", value=fargate_service.load_balancer.load_balancer_dns_name)
         CfnOutput(self, "UserPoolId", value=user_pool.user_pool_id)

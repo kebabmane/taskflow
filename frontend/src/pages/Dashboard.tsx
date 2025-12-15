@@ -9,6 +9,7 @@ import {
 import { useNavigate } from 'react-router-dom';
 import { useTasks } from '../api/tasks';
 import { StatusBadge } from '../components/common/StatusBadge';
+import { OutstandingTasksSummary } from '../components/dashboard/OutstandingTasksSummary';
 
 export function Dashboard() {
   const navigate = useNavigate();
@@ -51,6 +52,8 @@ export function Dashboard() {
         loading={isLoading}
         loadingText="Loading dashboard..."
       />
+
+      <OutstandingTasksSummary tasks={tasks} loading={isLoading} />
 
       <Container
         header={

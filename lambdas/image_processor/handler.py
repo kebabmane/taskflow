@@ -1,15 +1,21 @@
 """Lambda function for processing image attachments and generating thumbnails."""
 
-import json
 import os
 import urllib.parse
 from io import BytesIO
 
 import boto3
+from aws_lambda_powertools import Logger, Metrics, Tracer
+from aws_lambda_powertools.metrics import MetricUnit
+from aws_lambda_powertools.utilities.typing import LambdaContext
 from PIL import Image
 
 THUMBNAIL_SIZE = (200, 200)
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+
+logger = Logger()
+tracer = Tracer()
+metrics = Metrics()
 
 s3 = boto3.client("s3")
 dynamodb = boto3.resource("dynamodb")
@@ -18,7 +24,10 @@ BUCKET = os.environ["S3_BUCKET"]
 TASKS_TABLE = os.environ["DYNAMODB_TASKS_TABLE"]
 
 
-def handler(event: dict, context) -> dict:
+@logger.inject_lambda_context
+@tracer.capture_lambda_handler
+@metrics.log_metrics(capture_cold_start_metric=True)
+def handler(event: dict, context: LambdaContext) -> dict:
     """Process S3 upload events and generate thumbnails for images."""
     for record in event.get("Records", []):
         try:
@@ -28,15 +37,15 @@ def handler(event: dict, context) -> dict:
             # Check if this is an image file
             ext = os.path.splitext(key)[1].lower()
             if ext not in IMAGE_EXTENSIONS:
-                print(f"Skipping non-image file: {key}")
+                logger.info("Skipping non-image file", extra={"key": key})
                 continue
 
             # Skip if this is already a thumbnail
             if "/thumbnails/" in key:
-                print(f"Skipping thumbnail: {key}")
+                logger.info("Skipping thumbnail", extra={"key": key})
                 continue
 
-            print(f"Processing image: {key}")
+            logger.info("Processing image", extra={"key": key})
 
             # Download the image
             response = s3.get_object(Bucket=bucket, Key=key)
@@ -48,15 +57,18 @@ def handler(event: dict, context) -> dict:
             # Update DynamoDB with thumbnail key
             update_task_thumbnail(key, thumbnail_key)
 
-            print(f"Successfully processed {key}, thumbnail: {thumbnail_key}")
+            logger.info("Successfully processed image", extra={"key": key, "thumbnail_key": thumbnail_key})
+            metrics.add_metric(name="ImagesProcessed", unit=MetricUnit.Count, value=1)
 
         except Exception as e:
-            print(f"Error processing record: {e}")
+            logger.exception("Error processing record", extra={"error": str(e)})
+            metrics.add_metric(name="ProcessingErrors", unit=MetricUnit.Count, value=1)
             raise
 
-    return {"statusCode": 200, "body": json.dumps("Processing complete")}
+    return {"statusCode": 200, "body": "Processing complete"}
 
 
+@tracer.capture_method
 def generate_thumbnail(bucket: str, key: str, image_data: bytes) -> str:
     """Generate a thumbnail and upload to S3."""
     # Parse the key to construct thumbnail path
@@ -96,13 +108,14 @@ def generate_thumbnail(bucket: str, key: str, image_data: bytes) -> str:
     return thumbnail_key
 
 
+@tracer.capture_method
 def update_task_thumbnail(s3_key: str, thumbnail_key: str) -> None:
     """Update the task in DynamoDB with the thumbnail key."""
     # Parse user_id, task_id, and attachment_id from the S3 key
     # Format: attachments/{user_id}/{task_id}/{attachment_id}.{ext}
     parts = s3_key.split("/")
     if len(parts) < 4:
-        print(f"Cannot parse key for DynamoDB update: {s3_key}")
+        logger.warning("Cannot parse key for DynamoDB update", extra={"s3_key": s3_key})
         return
 
     user_id = parts[1]
@@ -115,7 +128,7 @@ def update_task_thumbnail(s3_key: str, thumbnail_key: str) -> None:
     response = table.get_item(Key={"userId": user_id, "taskId": task_id})
     item = response.get("Item")
     if not item:
-        print(f"Task not found: {user_id}/{task_id}")
+        logger.warning("Task not found", extra={"user_id": user_id, "task_id": task_id})
         return
 
     attachments = item.get("attachments", [])
@@ -127,7 +140,7 @@ def update_task_thumbnail(s3_key: str, thumbnail_key: str) -> None:
                 UpdateExpression=f"SET attachments[{i}].thumbnailKey = :tk",
                 ExpressionAttributeValues={":tk": thumbnail_key},
             )
-            print(f"Updated thumbnail for attachment {attachment_id}")
+            logger.info("Updated thumbnail for attachment", extra={"attachment_id": attachment_id})
             return
 
-    print(f"Attachment not found: {attachment_id}")
+    logger.warning("Attachment not found", extra={"attachment_id": attachment_id})

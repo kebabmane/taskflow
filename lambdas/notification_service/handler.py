@@ -1,11 +1,17 @@
 """Lambda function for sending daily task reminder notifications."""
 
-import json
 import os
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import boto3
+from aws_lambda_powertools import Logger, Metrics, Tracer
+from aws_lambda_powertools.metrics import MetricUnit
+from aws_lambda_powertools.utilities.typing import LambdaContext
 from boto3.dynamodb.conditions import Attr, Key
+
+logger = Logger()
+tracer = Tracer()
+metrics = Metrics()
 
 dynamodb = boto3.resource("dynamodb")
 sns = boto3.client("sns")
@@ -15,9 +21,12 @@ PREFERENCES_TABLE = os.environ["DYNAMODB_PREFERENCES_TABLE"]
 SNS_TOPIC_ARN = os.environ["SNS_TOPIC_ARN"]
 
 
-def handler(event: dict, context) -> dict:
+@logger.inject_lambda_context
+@tracer.capture_lambda_handler
+@metrics.log_metrics(capture_cold_start_metric=True)
+def handler(event: dict, context: LambdaContext) -> dict:
     """Send daily notifications for tasks due today or overdue."""
-    print("Starting daily notification job")
+    logger.info("Starting daily notification job")
 
     tasks_table = dynamodb.Table(TASKS_TABLE)
     prefs_table = dynamodb.Table(PREFERENCES_TABLE)
@@ -27,7 +36,7 @@ def handler(event: dict, context) -> dict:
 
     # Get all users with notifications enabled
     users_with_notifications = get_users_with_notifications(prefs_table)
-    print(f"Found {len(users_with_notifications)} users with notifications enabled")
+    logger.info("Found users with notifications enabled", extra={"count": len(users_with_notifications)})
 
     notification_count = 0
 
@@ -39,14 +48,16 @@ def handler(event: dict, context) -> dict:
             send_notification(user_id, tasks)
             notification_count += 1
 
-    print(f"Sent {notification_count} notifications")
+    logger.info("Notifications sent", extra={"count": notification_count})
+    metrics.add_metric(name="NotificationsSent", unit=MetricUnit.Count, value=notification_count)
 
     return {
         "statusCode": 200,
-        "body": json.dumps({"notificationsSent": notification_count}),
+        "body": {"notificationsSent": notification_count},
     }
 
 
+@tracer.capture_method
 def get_users_with_notifications(prefs_table) -> list[str]:
     """Get all user IDs that have notifications enabled."""
     users = []
@@ -73,6 +84,7 @@ def get_users_with_notifications(prefs_table) -> list[str]:
     return users
 
 
+@tracer.capture_method
 def get_tasks_due(tasks_table, user_id: str, today_str: str) -> list[dict]:
     """Get tasks that are due today or overdue for a user."""
     response = tasks_table.query(
@@ -85,6 +97,7 @@ def get_tasks_due(tasks_table, user_id: str, today_str: str) -> list[dict]:
     return response.get("Items", [])
 
 
+@tracer.capture_method
 def send_notification(user_id: str, tasks: list[dict]) -> None:
     """Send notification to user about their due tasks."""
     task_count = len(tasks)
@@ -135,4 +148,4 @@ def send_notification(user_id: str, tasks: list[dict]) -> None:
         },
     )
 
-    print(f"Sent notification to user {user_id} for {task_count} tasks")
+    logger.info("Sent notification to user", extra={"user_id": user_id, "task_count": task_count})

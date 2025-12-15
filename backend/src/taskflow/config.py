@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     debug: bool = False
     allowed_origins: list[str] = ["http://localhost:5173", "http://localhost:3000"]
 
+    # Service API Key (for machine-to-machine auth like Marvin agent)
+    service_api_key: str = ""
+    service_user_id: str = "marvin-agent"  # User ID for service account
+
     # Attachments
     max_attachment_size_mb: int = 10
     allowed_image_types: list[str] = ["image/jpeg", "image/png", "image/gif", "image/webp"]

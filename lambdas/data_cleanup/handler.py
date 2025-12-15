@@ -1,11 +1,17 @@
 """Lambda function for cleaning up old completed tasks."""
 
-import json
 import os
 from datetime import datetime, timedelta
 
 import boto3
+from aws_lambda_powertools import Logger, Metrics, Tracer
+from aws_lambda_powertools.metrics import MetricUnit
+from aws_lambda_powertools.utilities.typing import LambdaContext
 from boto3.dynamodb.conditions import Attr
+
+logger = Logger()
+tracer = Tracer()
+metrics = Metrics()
 
 dynamodb = boto3.resource("dynamodb")
 s3 = boto3.client("s3")
@@ -15,9 +21,12 @@ S3_BUCKET = os.environ["S3_BUCKET"]
 RETENTION_DAYS = 90
 
 
-def handler(event: dict, context) -> dict:
+@logger.inject_lambda_context
+@tracer.capture_lambda_handler
+@metrics.log_metrics(capture_cold_start_metric=True)
+def handler(event: dict, context: LambdaContext) -> dict:
     """Clean up completed tasks older than RETENTION_DAYS."""
-    print(f"Starting cleanup job for tasks completed more than {RETENTION_DAYS} days ago")
+    logger.info(f"Starting cleanup job for tasks completed more than {RETENTION_DAYS} days ago")
 
     tasks_table = dynamodb.Table(TASKS_TABLE)
 
@@ -46,7 +55,7 @@ def handler(event: dict, context) -> dict:
         )
         tasks_to_delete.extend(response.get("Items", []))
 
-    print(f"Found {len(tasks_to_delete)} tasks to delete")
+    logger.info("Found tasks to delete", extra={"count": len(tasks_to_delete)})
 
     for task in tasks_to_delete:
         user_id = task["userId"]
@@ -62,21 +71,22 @@ def handler(event: dict, context) -> dict:
         tasks_table.delete_item(Key={"userId": user_id, "taskId": task_id})
         deleted_tasks += 1
 
-        print(f"Deleted task {task_id} for user {user_id}")
+        logger.debug("Deleted task", extra={"task_id": task_id, "user_id": user_id})
 
-    print(f"Cleanup complete: {deleted_tasks} tasks, {deleted_files} files deleted")
+    logger.info("Cleanup complete", extra={"deleted_tasks": deleted_tasks, "deleted_files": deleted_files})
+    metrics.add_metric(name="TasksDeleted", unit=MetricUnit.Count, value=deleted_tasks)
+    metrics.add_metric(name="FilesDeleted", unit=MetricUnit.Count, value=deleted_files)
 
     return {
         "statusCode": 200,
-        "body": json.dumps(
-            {
-                "deletedTasks": deleted_tasks,
-                "deletedFiles": deleted_files,
-            }
-        ),
+        "body": {
+            "deletedTasks": deleted_tasks,
+            "deletedFiles": deleted_files,
+        },
     }
 
 
+@tracer.capture_method
 def delete_attachments(attachments: list[dict]) -> int:
     """Delete attachment files from S3."""
     objects_to_delete = []
@@ -101,6 +111,6 @@ def delete_attachments(attachments: list[dict]) -> int:
             s3.delete_objects(Bucket=S3_BUCKET, Delete={"Objects": batch})
             total_deleted += len(batch)
         except Exception as e:
-            print(f"Error deleting S3 objects: {e}")
+            logger.exception("Error deleting S3 objects", extra={"error": str(e)})
 
     return total_deleted

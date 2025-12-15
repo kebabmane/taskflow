@@ -2,15 +2,16 @@
 
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from taskflow.config import get_settings
 from taskflow.services.cognito import CognitoService
 from taskflow.services.dynamodb import DynamoDBService
 from taskflow.services.s3 import S3Service
 
-# Security scheme
-security = HTTPBearer()
+# Security scheme - auto_error=False to allow API key fallback
+security = HTTPBearer(auto_error=False)
 
 
 # Service singletons
@@ -53,12 +54,36 @@ class CurrentUser:
 
 
 async def get_current_user(
-    credentials: Annotated[HTTPAuthorizationCredentials, Depends(security)],
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(security)],
     cognito: Annotated[CognitoService, Depends(get_cognito_service)],
 ) -> CurrentUser:
-    """Validate JWT token and return current user."""
-    token = credentials.credentials
+    """Validate JWT token or API key and return current user."""
+    settings = get_settings()
 
+    # Check for API key in X-API-Key header (for service accounts like Marvin)
+    api_key = request.headers.get("X-API-Key")
+    if api_key and settings.service_api_key:
+        if api_key == settings.service_api_key:
+            return CurrentUser(
+                user_id=settings.service_user_id,
+                email=None,
+                username="marvin",
+            )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid API key",
+        )
+
+    # Fall back to Bearer token auth
+    if not credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing authentication",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    token = credentials.credentials
     claims = await cognito.validate_token(token)
     if not claims:
         raise HTTPException(
