@@ -39,8 +39,10 @@ class TaskFlowStack(Stack):
         vpc = ec2.Vpc(
             self,
             "TaskFlowVpc",
+            ip_addresses=ec2.IpAddresses.cidr("172.16.0.0/16"),
             max_azs=2,
             nat_gateways=1,
+            restrict_default_security_group=False,
             subnet_configuration=[
                 ec2.SubnetConfiguration(
                     name="Public",
@@ -183,7 +185,7 @@ class TaskFlowStack(Stack):
         preferences_table.grant_read_write_data(task_role)
         attachments_bucket.grant_read_write(task_role)
 
-        # ECS Fargate Service
+        # ECS Fargate Service (uses auto-created log group with retention)
         fargate_service = ecs_patterns.ApplicationLoadBalancedFargateService(
             self,
             "ApiService",
@@ -204,6 +206,7 @@ class TaskFlowStack(Stack):
                     "COGNITO_REGION": self.region,
                 },
                 task_role=task_role,
+                enable_logging=True,
             ),
             public_load_balancer=True,
             assign_public_ip=False,
@@ -233,6 +236,31 @@ class TaskFlowStack(Stack):
             self,
             "NotificationTopic",
             topic_name="taskflow-notifications",
+        )
+
+        # Lambda Log Groups (created before functions to set retention)
+        image_processor_log_group = logs.LogGroup(
+            self,
+            "ImageProcessorLogGroup",
+            log_group_name="/aws/lambda/taskflow-image-processor",
+            retention=logs.RetentionDays.ONE_MONTH,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+
+        notification_log_group = logs.LogGroup(
+            self,
+            "NotificationLogGroup",
+            log_group_name="/aws/lambda/taskflow-notification-service",
+            retention=logs.RetentionDays.ONE_MONTH,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+
+        cleanup_log_group = logs.LogGroup(
+            self,
+            "CleanupLogGroup",
+            log_group_name="/aws/lambda/taskflow-data-cleanup",
+            retention=logs.RetentionDays.ONE_MONTH,
+            removal_policy=RemovalPolicy.DESTROY,
         )
 
         # Lambda Functions
@@ -312,15 +340,6 @@ class TaskFlowStack(Stack):
             targets=[targets.LambdaFunction(cleanup_lambda)],
         )
 
-        # CloudWatch Log Groups
-        logs.LogGroup(
-            self,
-            "ApiLogGroup",
-            log_group_name="/ecs/taskflow-api",
-            retention=logs.RetentionDays.THREE_MONTHS,
-            removal_policy=RemovalPolicy.DESTROY,
-        )
-
         # Frontend Hosting - S3 + CloudFront
         frontend_bucket = s3.Bucket(
             self,
@@ -344,6 +363,23 @@ class TaskFlowStack(Stack):
         api_origin = origins.HttpOrigin(
             fargate_service.load_balancer.load_balancer_dns_name,
             protocol_policy=cloudfront.OriginProtocolPolicy.HTTP_ONLY,
+        )
+
+        # CloudFront Access Logs Bucket
+        cloudfront_logs_bucket = s3.Bucket(
+            self,
+            "CloudFrontLogsBucket",
+            bucket_name=f"taskflow-cloudfront-logs-{self.region}-{self.account}",
+            encryption=s3.BucketEncryption.S3_MANAGED,
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            removal_policy=RemovalPolicy.DESTROY,
+            auto_delete_objects=True,
+            lifecycle_rules=[
+                s3.LifecycleRule(
+                    expiration=Duration.days(90),
+                )
+            ],
+            object_ownership=s3.ObjectOwnership.BUCKET_OWNER_PREFERRED,
         )
 
         # CloudFront Distribution
@@ -388,6 +424,9 @@ class TaskFlowStack(Stack):
                     ttl=Duration.seconds(0),
                 ),
             ],
+            enable_logging=True,
+            log_bucket=cloudfront_logs_bucket,
+            log_file_prefix="cloudfront/",
         )
 
         # Deploy frontend assets
@@ -408,7 +447,7 @@ class TaskFlowStack(Stack):
             zone_name="taskflow.com",
         )
 
-        # DNS Record for frontend - CNAME to CloudFront
+        # DNS Record for frontend (app.taskflow.com) - CNAME to CloudFront
         route53.CnameRecord(
             self,
             "FrontendDnsRecord",
@@ -418,14 +457,24 @@ class TaskFlowStack(Stack):
             ttl=Duration.minutes(5),
         )
 
-        # DNS Record for API - CNAME to ALB
+        # DNS Record for API (api.taskflow.com) - CNAME to CloudFront
         route53.CnameRecord(
             self,
             "ApiDnsRecord",
             zone=hosted_zone,
             record_name="api",
-            domain_name=fargate_service.load_balancer.load_balancer_dns_name,
+            domain_name=distribution.distribution_domain_name,
             ttl=Duration.minutes(5),
+        )
+
+        # DNS Record for root domain (taskflow.com) - A record alias to CloudFront
+        route53.ARecord(
+            self,
+            "RootDnsRecord",
+            zone=hosted_zone,
+            target=route53.RecordTarget.from_alias(
+                route53_targets.CloudFrontTarget(distribution)
+            ),
         )
 
         # Outputs
@@ -439,5 +488,6 @@ class TaskFlowStack(Stack):
         CfnOutput(self, "PreferencesTableName", value=preferences_table.table_name)
         CfnOutput(self, "FrontendUrl", value=f"https://{distribution.distribution_domain_name}")
         CfnOutput(self, "FrontendBucketName", value=frontend_bucket.bucket_name)
+        CfnOutput(self, "RootDomain", value="taskflow.com")
         CfnOutput(self, "AppDomain", value="app.taskflow.com")
         CfnOutput(self, "ApiDomain", value="api.taskflow.com")
