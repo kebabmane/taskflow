@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from taskflow.config import get_settings
-from taskflow.routers import attachments, auth, tasks, user
+from taskflow.routers import attachments, auth, chat, security, tasks, user
 
 settings = get_settings()
 
@@ -33,7 +33,9 @@ async def health_check() -> dict:
 
 
 # Include routers
+app.include_router(security.router)  # Root path for .well-known verification
 app.include_router(auth.router, prefix="/api/v1")
 app.include_router(tasks.router, prefix="/api/v1")
 app.include_router(attachments.router, prefix="/api/v1")
 app.include_router(user.router, prefix="/api/v1")
+app.include_router(chat.router, prefix="/api/v1")
